@@ -96,7 +96,7 @@ inline void logDataset(
     float features[8])
 {
     for (int i = 0; i < 8; ++i)
-        if (!isfinite(features[i])) return; // Invalid windows are never training rows.
+        if (!isfinite(features[i])) return;
 
     Serial.print(time); Serial.print(",");
 
@@ -109,7 +109,7 @@ inline void logDataset(
     Serial.print(features[6]); Serial.print(",");
     Serial.print(features[7]); Serial.print(",");
 
-    Serial.println(datasetLabel); // Ground truth selected by operator, not model output.
+    Serial.println(datasetLabel);
 }
 
 inline void runLogger(

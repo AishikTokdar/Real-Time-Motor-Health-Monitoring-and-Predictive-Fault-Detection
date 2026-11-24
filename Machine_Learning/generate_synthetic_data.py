@@ -17,7 +17,6 @@ MAX_SYNTHETIC_WEIGHT_RATIO = 0.10
 
 
 def generate_scenarios(real_training, samples_per_class=SAMPLES_PER_CLASS, seed=SEED):
-    """Use only the supplied training partition to choose baseline magnitudes."""
     if samples_per_class < 1:
         raise ValueError("samples_per_class must be positive")
     healthy = real_training.loc[real_training.status == "NORMAL"]
@@ -30,7 +29,6 @@ def generate_scenarios(real_training, samples_per_class=SAMPLES_PER_CLASS, seed=
     rows = []
     for label in SCENARIO_CLASSES:
         for index in range(samples_per_class):
-            # Only single-fault cases: do not invent labels for simultaneous faults.
             vib_mean = float(np.clip(gravity_mean * rng.uniform(0.98, 1.02), 8.5, 10.5))
             vib_std = rng.uniform(0.04, 0.20)
             current_mean = rng.uniform(0.05, 0.14)
@@ -50,8 +48,6 @@ def generate_scenarios(real_training, samples_per_class=SAMPLES_PER_CLASS, seed=
                 current_std = min(rng.uniform(0, 0.025), current_mean)
                 vib_std = rng.uniform(0.02, 0.08)
                 temp = rng.uniform(25, 40)
-            # Moment consistency: RMS^2 = mean^2 + population variance. These
-            # are magnitude/absolute-current statistics, matching firmware units.
             rows.append({
                 "time_ms": index * 1500,
                 "vib_rms": float(np.hypot(vib_mean, vib_std)),
@@ -66,11 +62,6 @@ def generate_scenarios(real_training, samples_per_class=SAMPLES_PER_CLASS, seed=
 
 
 def augment_training(real_training, real_weights):
-    """Add thermal priors only; other generated states are simulation exercises.
-
-    Invented mechanical/electrical combinations can conflict with measured normal
-    transients. Limit training augmentation to the missing thermal operating range.
-    """
     synthetic = generate_scenarios(real_training)
     synthetic = synthetic.loc[synthetic.status == "OVERHEAT"].reset_index(drop=True)
     synthetic_weights = np.full(len(synthetic),

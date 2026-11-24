@@ -28,7 +28,7 @@ volatile unsigned long lastPulseTime = 0;
 float filteredRPM = 0;
 float previousHealth = 100;
 float offsetVoltage = ACS712_OFFSET;
-float vibBaseline = 0; // Calibration diagnostic only; not subtracted from ML features.
+float vibBaseline = 0;
 float tempOffset = 0;
 unsigned long rpmDebounceUs = 10000;
 unsigned long temperatureRequestTime = 0;
@@ -83,7 +83,7 @@ void setup()
     if (displayReady) showStartupScreen();
     else Serial.println("OLED initialization failed; monitoring continues");
 
-    readRPM(); // Establish pulse baseline after the startup delays.
+    readRPM();
     attachInterrupt(digitalPinToInterrupt(IR_PIN), countPulse, RISING);
     lastSampleTime = millis();
     beginIoT();

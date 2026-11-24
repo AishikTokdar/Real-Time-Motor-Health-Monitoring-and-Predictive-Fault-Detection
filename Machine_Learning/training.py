@@ -1,8 +1,9 @@
-"""Shared dataset contract and reproducible evaluation for the two classifiers."""
 from pathlib import Path
 import csv
 import hashlib
+import io
 import os
+import tempfile
 
 import joblib
 import numpy as np
@@ -18,7 +19,6 @@ COLUMNS = ["time_ms", *FEATURES, "status"]
 
 
 def load_dataset(path):
-    # pandas may silently use a surplus CSV field as the index. Reject it first.
     with Path(path).open(newline="", encoding="utf-8-sig") as stream:
         rows = csv.reader(stream)
         if next(rows, None) != COLUMNS:
@@ -45,11 +45,7 @@ def load_dataset(path):
 
 
 def training_weights(data):
-    """Equal class mass; soften the influence of dense class/time blocks.
-
-    Weights are computed separately inside each training fold. No observations
-    are invented, repeated or removed to make minority classes look larger.
-    """
+    """Compute weights within each training fold to prevent data leakage."""
     block = data.time_ms // 30000
     density = data.groupby([data.status, block]).status.transform("size")
     weights = 1.0 / np.sqrt(density.to_numpy(dtype=float))
@@ -96,8 +92,6 @@ def evaluate(model, data, splits, title, use_synthetic=False):
 def train_and_save(model, model_path, dataset_path=None, use_synthetic=False):
     dataset_path = Path(dataset_path or BASE_DIR / "dataset.txt")
     data = load_dataset(dataset_path)
-    # Use contiguous acquisition blocks and keep all records of a timestamp
-    # together. Blocks are approximate: the file has no independent run IDs.
     blocks = (data.time_ms // 30000).to_numpy()
     if pd.Series(blocks).nunique() < 5:
         raise ValueError("Need at least five time blocks for grouped evaluation")
@@ -146,21 +140,26 @@ def train_and_save(model, model_path, dataset_path=None, use_synthetic=False):
             "thermal_rule_celsius": [60, 90],
         }
     model_path = Path(model_path)
-    temporary = model_path.with_suffix(model_path.suffix + ".tmp")
+    buffer = io.BytesIO()
+    joblib.dump(model, buffer)
+    payload = buffer.getvalue()
+    restored = joblib.load(io.BytesIO(payload))
+    if not np.array_equal(restored.predict(fitting[FEATURES]), model.predict(fitting[FEATURES])):
+        raise ValueError("Serialized model failed prediction verification")
+    temporary = None
     try:
-        joblib.dump(model, temporary)
-        restored = joblib.load(temporary)
-        if not np.array_equal(restored.predict(fitting[FEATURES]), model.predict(fitting[FEATURES])):
-            raise ValueError("Serialized model failed prediction verification")
+        with tempfile.NamedTemporaryFile(mode="wb", dir=model_path.parent,
+                                         prefix=model_path.name + ".", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
         try:
             temporary.replace(model_path)
         except PermissionError:
-            # Some Windows repositories grant file writes but deny deletion/
-            # rename of inherited files. Keep their ACLs and support that case.
             # This fallback is not crash-atomic; normal saves still use replace.
             if not model_path.is_file():
                 raise
-            payload = temporary.read_bytes()
             with model_path.open("r+b") as stream:
                 original = stream.read()
                 try:
@@ -177,6 +176,8 @@ def train_and_save(model, model_path, dataset_path=None, use_synthetic=False):
                     raise
             print("Saved using in-place write: this file's Windows ACL denies rename/replace")
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     print("Saved model:", model_path)
+    print("Trusted training output SHA-256:", hashlib.sha256(payload).hexdigest())
     return model

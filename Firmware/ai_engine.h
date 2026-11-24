@@ -13,6 +13,10 @@ inline int runAI(float features[8])
 {
     for (int i = 0; i < 8; ++i)
         if (!isfinite(features[i])) return -1;
+    for (int i = 0; i < 7; ++i)
+        if (features[i] < 0) return -1;
+    if (features[6] > RPM_MAX_VALID || features[7] < -55 || features[7] > 125)
+        return -1;
     return model.predict(features);
 }
 
@@ -40,9 +44,11 @@ inline String updateFaultState(int prediction, float rpm,
         abnormalCount = 0;
         return "SENSOR_ERROR";
     }
-    // Thermal/electrical limits apply even when the model says stopped/normal.
-    if (temperature >= TEMPERATURE_THRESHOLD) detected = "OVERHEAT";
-    else if (currentRMS >= CURRENT_THRESHOLD) detected = "OVERCURRENT";
+    if (temperature >= TEMPERATURE_THRESHOLD || currentRMS >= CURRENT_THRESHOLD) {
+        candidate = "NORMAL";
+        abnormalCount = 0;
+        return temperature >= TEMPERATURE_THRESHOLD ? "OVERHEAT" : "OVERCURRENT";
+    }
     bool abnormal = detected != "NORMAL" && detected != "STOPPED";
     if (abnormal) {
         if (candidate != detected) {

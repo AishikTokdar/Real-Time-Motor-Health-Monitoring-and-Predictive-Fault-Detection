@@ -1,4 +1,3 @@
-// ESP32 GPIO25 TX -> pin 2 RX, shared GND.
 #include <Wire.h>
 #include <hd44780.h>
 #include <hd44780ioClass/hd44780_I2Cexp.h>
@@ -67,7 +66,8 @@ void loop()
             packetLength = 0;
             discarding = false;
         } else if (c != '\r' && !discarding) {
-            if (packetLength < sizeof(packet) - 1) packet[packetLength++] = c;
+            if (c < ' ' || c > '~') discarding = true;
+            else if (packetLength < sizeof(packet) - 1) packet[packetLength++] = c;
             else discarding = true;
         }
     }

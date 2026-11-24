@@ -22,8 +22,7 @@ extern bool accelReady;
 extern bool currentCalibrationValid;
 extern unsigned long temperatureRequestTime;
 
-// Define the ISR once in the sketch: inline IRAM functions can produce invalid
-// literal placement when linked by the ESP32 Xtensa toolchain.
+// Keep the ISR out of line to avoid Xtensa IRAM relocation errors.
 void countPulse();
 
 inline float readRPM()
@@ -52,7 +51,6 @@ inline float readRPM()
     return filteredRPM;
 }
 
-// Conversion runs in the background; never wait 750 ms in the sampling loop.
 inline float readTemperature()
 {
     static float lastTemperature = NAN;
@@ -71,8 +69,7 @@ inline float readTemperature()
 inline bool readVibration(float &mean, float &rms, float &stddev)
 {
     mean = rms = stddev = NAN;
-    // The Adafruit driver returns true from getEvent even on I2C read failure.
-    // Check the device ID as well, including after a window acquired mid-removal.
+    // getEvent can succeed on I2C failure; verify the device ID around sampling.
     if (!accelReady || accel.getDeviceID() != 0xE5) return false;
     float runningMean = 0, m2 = 0;
     for (int i = 0; i < VIBRATION_SAMPLES; ++i) {
@@ -85,10 +82,8 @@ inline bool readVibration(float &mean, float &rms, float &stddev)
         float delta = magnitude - runningMean;
         runningMean += delta / (i + 1);
         m2 += delta * (magnitude - runningMean);
-        // ADXL345 is configured for 100 Hz. Avoid rereading one sample in a burst.
         delay(VIBRATION_SAMPLE_INTERVAL_MS);
     }
-    // Keep all features in the same uncorrected magnitude domain as training.
     if (accel.getDeviceID() != 0xE5) return false;
     mean = runningMean;
     float variance = m2 / VIBRATION_SAMPLES;
@@ -105,7 +100,6 @@ inline bool readCurrent(float &mean, float &rms, float &stddev)
     float runningMean = 0, m2 = 0;
     for (int i = 0; i < CURRENT_SAMPLES; ++i) {
         int adc = analogRead(CURRENT_PIN);
-        // Dropping clipped peaks biases RMS low: reject the complete window.
         if (adc < 10 || adc > 4000) return false;
         float current = (adc * 3.3f / 4095.0f - offsetVoltage) / ACS712_SENSITIVITY;
         if (fabsf(current) < 0.05f) current = 0;

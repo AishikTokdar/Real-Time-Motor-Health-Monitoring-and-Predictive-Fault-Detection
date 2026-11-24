@@ -20,6 +20,8 @@ venv/
 env/
 ENV/
 .env
+.env.*
+!.env.example
 secrets.h
 
 # IDE and Editor configurations

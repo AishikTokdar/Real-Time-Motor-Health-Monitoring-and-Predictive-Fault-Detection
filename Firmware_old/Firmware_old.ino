@@ -101,8 +101,7 @@ extern bool accelReady;
 extern bool currentCalibrationValid;
 extern unsigned long temperatureRequestTime;
 
-// Define the ISR once in the sketch: inline IRAM functions can produce invalid
-// literal placement when linked by the ESP32 Xtensa toolchain.
+// Keep the ISR out of line to avoid Xtensa IRAM relocation errors.
 void countPulse();
 
 inline float readRPM();
@@ -132,7 +131,6 @@ inline float readRPM()
     return filteredRPM;
 }
 
-// Conversion runs in the background; never wait 750 ms in the sampling loop.
 inline float readTemperature();
 inline float readTemperature()
 {
@@ -153,8 +151,7 @@ inline bool readVibration(float &mean, float &rms, float &stddev);
 inline bool readVibration(float &mean, float &rms, float &stddev)
 {
     mean = rms = stddev = NAN;
-    // The Adafruit driver returns true from getEvent even on I2C read failure.
-    // Check the device ID as well, including after a window acquired mid-removal.
+    // getEvent can succeed on I2C failure; verify the device ID around sampling.
     if (!accelReady || accel.getDeviceID() != 0xE5) return false;
     float runningMean = 0, m2 = 0;
     for (int i = 0; i < VIBRATION_SAMPLES; ++i) {
@@ -167,10 +164,8 @@ inline bool readVibration(float &mean, float &rms, float &stddev)
         float delta = magnitude - runningMean;
         runningMean += delta / (i + 1);
         m2 += delta * (magnitude - runningMean);
-        // ADXL345 is configured for 100 Hz. Avoid rereading one sample in a burst.
         delay(VIBRATION_SAMPLE_INTERVAL_MS);
     }
-    // Keep all features in the same uncorrected magnitude domain as training.
     if (accel.getDeviceID() != 0xE5) return false;
     mean = runningMean;
     float variance = m2 / VIBRATION_SAMPLES;
@@ -188,7 +183,6 @@ inline bool readCurrent(float &mean, float &rms, float &stddev)
     float runningMean = 0, m2 = 0;
     for (int i = 0; i < CURRENT_SAMPLES; ++i) {
         int adc = analogRead(CURRENT_PIN);
-        // Dropping clipped peaks biases RMS low: reject the complete window.
         if (adc < 10 || adc > 4000) return false;
         float current = (adc * 3.3f / 4095.0f - offsetVoltage) / ACS712_SENSITIVITY;
         if (fabsf(current) < 0.05f) current = 0;
@@ -266,6 +260,10 @@ inline int runAI(float features[8])
 {
     for (int i = 0; i < 8; ++i)
         if (!isfinite(features[i])) return -1;
+    for (int i = 0; i < 7; ++i)
+        if (features[i] < 0) return -1;
+    if (features[6] > RPM_MAX_VALID || features[7] < -55 || features[7] > 125)
+        return -1;
     return model.predict(features);
 }
 
@@ -296,9 +294,11 @@ inline String updateFaultState(int prediction, float rpm,
         abnormalCount = 0;
         return "SENSOR_ERROR";
     }
-    // Thermal/electrical limits apply even when the model says stopped/normal.
-    if (temperature >= TEMPERATURE_THRESHOLD) detected = "OVERHEAT";
-    else if (currentRMS >= CURRENT_THRESHOLD) detected = "OVERCURRENT";
+    if (temperature >= TEMPERATURE_THRESHOLD || currentRMS >= CURRENT_THRESHOLD) {
+        candidate = "NORMAL";
+        abnormalCount = 0;
+        return temperature >= TEMPERATURE_THRESHOLD ? "OVERHEAT" : "OVERCURRENT";
+    }
     bool abnormal = detected != "NORMAL" && detected != "STOPPED";
     if (abnormal) {
         if (candidate != detected) {
@@ -622,15 +622,14 @@ inline void displayMotorData(
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <WiFi.h>
 
-#include <BlynkSimpleEsp32.h>
+#include <BlynkSimpleEsp32_SSL.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/queue.h>
 
-// Only the cloud task accesses WiFi/Blynk. The sensor task copies snapshots into
-// a one-element queue, so DNS/TCP/cloud outages cannot block local monitoring.
 struct CloudTelemetry {
     float temperature, vibration, current;
     int health, rpm, maintenanceScore;
@@ -645,7 +644,6 @@ inline void publishCloudData(const CloudTelemetry &data);
 inline void publishCloudData(const CloudTelemetry &data)
 {
     if (!Blynk.connected()) return;
-    // -1 represents unavailable values on the dashboard; never transmit NaN.
     Blynk.virtualWrite(V0, isfinite(data.temperature) ? data.temperature : -1);
     Blynk.virtualWrite(V1, isfinite(data.vibration) ? data.vibration : -1);
     Blynk.virtualWrite(V2, isfinite(data.current) ? data.current : -1);
@@ -672,6 +670,7 @@ inline void cloudTask(void *)
     WiFi.begin(WIFI_SSID, WIFI_PASS);
     bool useBlynk = BLYNK_AUTH_TOKEN[0] != '\0' && BLYNK_TEMPLATE_ID[0] != '\0';
     if (useBlynk) Blynk.config(BLYNK_AUTH_TOKEN);
+    bool timeSyncStarted = false;
     for (;;) {
         if (xQueueReceive(cloudQueue, &latest, 0) == pdTRUE) haveData = true;
         unsigned long now = millis();
@@ -683,18 +682,24 @@ inline void cloudTask(void *)
                 WiFi.begin(WIFI_SSID, WIFI_PASS);
             }
         } else if (useBlynk) {
+            if (!timeSyncStarted) {
+                configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+                timeSyncStarted = true;
+            }
+            if (time(nullptr) < 1700000000) {
+                vTaskDelay(pdMS_TO_TICKS(100));
+                continue;
+            }
             if (!Blynk.connected() && now - cloudAttempt >= CLOUD_RETRY_MS) {
                 cloudAttempt = now;
                 Blynk.connect(CLOUD_CONNECT_TIMEOUT_MS);
             }
-            // A failed attempt is retried explicitly, not through run() each loop.
             if (Blynk.connected()) Blynk.run();
             if (Blynk.connected() && haveData) {
                 if (latest.alertSequence != 0 && latest.alertSequence != sentAlert) {
                     char message[80];
                     snprintf(message, sizeof(message), "Motor alert: %s. Inspect motor and sensors.", latest.alertFault);
                     Blynk.logEvent("motor_fault", message);
-                    // This records a connected send attempt, not server acknowledgment.
                     if (Blynk.connected()) sentAlert = latest.alertSequence;
                 }
                 if (now - published >= 2000) {
@@ -712,7 +717,7 @@ inline void beginIoT()
 {
     if (WIFI_SSID[0] == '\0') return;
     cloudQueue = xQueueCreate(1, sizeof(CloudTelemetry));
-    if (cloudQueue && xTaskCreate(cloudTask, "motor-cloud", 4096, nullptr, 1, nullptr) != pdPASS) {
+    if (cloudQueue && xTaskCreate(cloudTask, "motor-cloud", 8192, nullptr, 1, nullptr) != pdPASS) {
         vQueueDelete(cloudQueue);
         cloudQueue = nullptr;
         Serial.println("Cloud task unavailable; local monitoring continues");
@@ -739,7 +744,6 @@ inline void queueTelemetry(CloudTelemetry &data)
     }
     data.alertSequence = alertSequence;
     snprintf(data.alertFault, sizeof(data.alertFault), "%s", alertFault);
-    // Queue overwrite keeps the latest alert pending even across offline recovery.
     if (cloudQueue) xQueueOverwrite(cloudQueue, &data);
 }
 #endif
@@ -946,7 +950,7 @@ inline void logDataset(
     float features[8])
 {
     for (int i = 0; i < 8; ++i)
-        if (!isfinite(features[i])) return; // Invalid windows are never training rows.
+        if (!isfinite(features[i])) return;
 
     Serial.print(time); Serial.print(",");
 
@@ -959,7 +963,7 @@ inline void logDataset(
     Serial.print(features[6]); Serial.print(",");
     Serial.print(features[7]); Serial.print(",");
 
-    Serial.println(datasetLabel); // Ground truth selected by operator, not model output.
+    Serial.println(datasetLabel);
 }
 
 
@@ -1148,7 +1152,7 @@ volatile unsigned long lastPulseTime = 0;
 float filteredRPM = 0;
 float previousHealth = 100;
 float offsetVoltage = ACS712_OFFSET;
-float vibBaseline = 0; // Calibration diagnostic only; not subtracted from ML features.
+float vibBaseline = 0;
 float tempOffset = 0;
 unsigned long rpmDebounceUs = 10000;
 unsigned long temperatureRequestTime = 0;
@@ -1202,7 +1206,7 @@ void setup()
     if (displayReady) showStartupScreen();
     else Serial.println("OLED initialization failed; monitoring continues");
 
-    readRPM(); // Establish pulse baseline after the startup delays.
+    readRPM();
     attachInterrupt(digitalPinToInterrupt(IR_PIN), countPulse, RISING);
     lastSampleTime = millis();
     beginIoT();
